@@ -33,6 +33,7 @@ class SereneDBBackend:
     def __init__(self, cfg: SereneDBConfig):
         self.cfg = cfg
         self._conn: psycopg.Connection[dict[str, Any]] | None = None
+        self.skipped_settings: list[str] = []
 
     def _connection(self) -> psycopg.Connection[dict[str, Any]]:
         if self._conn is None or self._conn.closed:
@@ -50,15 +51,25 @@ class SereneDBBackend:
         return self._conn
 
     def _apply_search_settings(self, conn: psycopg.Connection[dict[str, Any]]) -> None:
+        settings: list[tuple[str, int]] = []
+        if int(self.cfg.vector_search_nprobe) > 0:
+            settings.append(("sdb_ivf_search_nprobe", int(self.cfg.vector_search_nprobe)))
+        if int(self.cfg.vector_rerank_factor) >= 0:
+            settings.append(("sdb_rerank_factor", int(self.cfg.vector_rerank_factor)))
+        if not settings:
+            return
         with conn.cursor() as cur:
-            if int(self.cfg.vector_search_nprobe) > 0:
-                cur.execute(
-                    f"SET sdb_ivf_search_nprobe = {int(self.cfg.vector_search_nprobe)}"
-                )
-            if int(self.cfg.vector_rerank_factor) >= 0:
-                cur.execute(
-                    f"SET sdb_rerank_factor = {int(self.cfg.vector_rerank_factor)}"
-                )
+            # Skip settings the server version does not define: SereneDB 26.12
+            # removed sdb_rerank_factor (sdb_ann_rescore_width replaced it).
+            cur.execute(
+                "SELECT name FROM pg_settings WHERE name = ANY(%s)",
+                ([name for name, _ in settings],),
+            )
+            known = {str(row["name"]) for row in cur.fetchall()}
+            self.skipped_settings = [name for name, _ in settings if name not in known]
+            for name, value in settings:
+                if name in known:
+                    cur.execute(f"SET {name} = {value}")
 
     def close(self) -> None:
         if self._conn is not None:
@@ -216,7 +227,13 @@ class SereneDBBackend:
             cur.execute(
                 f"CREATE INDEX {index} ON {table} USING inverted ({', '.join(specs)})"
             )
-            cur.execute(f"VACUUM (REFRESH_TABLE) {table}")
+            try:
+                cur.execute(f"VACUUM (REFRESH_TABLE) {table}")
+            except psycopg.errors.SyntaxError:
+                # SereneDB 26.12 makes committed rows searchable at once and
+                # replaced REFRESH_* with FLUSH_*, which writes buffered rows
+                # to the table's segments.
+                cur.execute(f"VACUUM (FLUSH_TABLE) {table}")
 
     def bulk_index(self, docs: list[dict[str, Any]], *, with_vector: bool) -> int:
         if not docs:
@@ -229,7 +246,10 @@ class SereneDBBackend:
             if vector_dimension <= 0:
                 raise ValueError("SereneDB vector document is missing its embedding")
             columns.append(self._vector_field_sql())
-            placeholders.append(f"%s::FLOAT[{vector_dimension}]")
+            # Send vectors as binary parameters: text-encoding a 4096-float list
+            # costs ~4 ms per row in psycopg; binary is ~9x cheaper and stores the
+            # same values.
+            placeholders.append(f"%b::FLOAT[{vector_dimension}]")
         rows: list[tuple[Any, ...]] = []
         for doc in docs:
             values: list[Any] = [
@@ -305,14 +325,22 @@ class SereneDBBackend:
         if not values or int(limit) <= 0:
             return []
         operator = self._vector_operator()
+        ann = str(self.cfg.vector_query_mode or "exact").strip().lower() == "index"
+        # SereneDB walks the ANN index only for a plain `ORDER BY <distance> LIMIT k`.
+        # A secondary sort key makes it brute-force every stored vector, so exact
+        # mode keeps the `id` tie-breaker and index mode breaks ties client-side.
+        order_by = "distance" if ann else "distance, id"
         sql = (
             f"SELECT doc_id, {self._vector_field_sql()} {operator} "
             f"%s::FLOAT[{len(values)}] AS distance FROM {self._vector_source_sql()} "
-            "ORDER BY distance, id LIMIT %s"
+            f"ORDER BY {order_by} LIMIT %s"
         )
         with self._connection().cursor() as cur:
             cur.execute(sql, (values, int(limit)))
-            return [dict(row) for row in cur.fetchall()]
+            rows = [dict(row) for row in cur.fetchall()]
+        if ann:
+            rows.sort(key=lambda row: (float(row["distance"]), str(row["doc_id"])))
+        return rows
 
     def search_hybrid(
         self,
@@ -328,20 +356,45 @@ class SereneDBBackend:
         candidates = max(int(limit), int(self.cfg.hybrid_candidates))
         alpha = min(1.0, max(0.0, float(self.cfg.hybrid_alpha)))
         rrf_k = max(1, int(self.cfg.hybrid_rrf_k))
-        lexical = self.search_lexical(text, limit=candidates)
-        semantic = self.search_vector(values, limit=candidates)
-        scores: dict[str, float] = {}
-        for rank, row in enumerate(lexical, start=1):
-            doc_id = str(row.get("doc_id", ""))
-            if doc_id:
-                scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 - alpha) / (
-                    rrf_k + rank
-                )
-        for rank, row in enumerate(semantic, start=1):
-            doc_id = str(row.get("doc_id", ""))
-            if doc_id:
-                scores[doc_id] = scores.get(doc_id, 0.0) + alpha / (rrf_k + rank)
-        ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[
-            : int(limit)
-        ]
-        return [{"doc_id": doc_id, "score": score} for doc_id, score in ranked]
+        predicate, match_params = self._lexical_predicate(text)
+        index = self._index_sql()
+        ann = str(self.cfg.vector_query_mode or "exact").strip().lower() == "index"
+        # One statement: SereneDB ranks both branches and applies weighted RRF
+        # server-side. The vector branch keeps the plain `ORDER BY distance LIMIT k`
+        # that walks the ANN index; ties are ranked afterwards, as in search_vector.
+        vector_columns = "doc_id" if ann else "doc_id, id"
+        vector_order = "distance" if ann else "distance, id"
+        vector_rank = "distance, doc_id" if ann else "distance, id"
+        sql = (
+            "WITH lexical AS ("
+            "SELECT doc_id, ROW_NUMBER() OVER (ORDER BY score DESC, id) AS branch_rank FROM ("
+            f"SELECT doc_id, id, BM25({index}.tableoid) AS score FROM {index} "
+            f"WHERE {predicate} ORDER BY score DESC, id LIMIT %s) AS lexical_hits), "
+            "semantic AS ("
+            f"SELECT doc_id, ROW_NUMBER() OVER (ORDER BY {vector_rank}) AS branch_rank FROM ("
+            f"SELECT {vector_columns}, {self._vector_field_sql()} {self._vector_operator()} "
+            f"%s::FLOAT[{len(values)}] AS distance FROM {self._vector_source_sql()} "
+            f"ORDER BY {vector_order} LIMIT %s) AS semantic_hits) "
+            "SELECT doc_id, SUM(weight) AS score FROM ("
+            "SELECT doc_id, %s::DOUBLE PRECISION / (%s + branch_rank) AS weight FROM lexical "
+            "UNION ALL "
+            "SELECT doc_id, %s::DOUBLE PRECISION / (%s + branch_rank) AS weight FROM semantic"
+            ") AS fused GROUP BY doc_id ORDER BY score DESC, doc_id LIMIT %s"
+        )
+        params = (
+            *match_params,
+            candidates,
+            values,
+            candidates,
+            1.0 - alpha,
+            rrf_k,
+            alpha,
+            rrf_k,
+            int(limit),
+        )
+        with self._connection().cursor() as cur:
+            cur.execute(sql, params)
+            return [
+                {"doc_id": str(row["doc_id"]), "score": float(row["score"])}
+                for row in cur.fetchall()
+            ]

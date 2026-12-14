@@ -522,9 +522,8 @@ def _qdrant_hybrid_label(cfg: AppConfig) -> str:
 
 
 def _hybrid_implementation(engine: str, mode: str) -> str:
-    if mode != "hybrid":
-        return ""
-    return "non-native" if engine == "serenedb" else "native"
+    # Every bundled backend fuses hybrid results inside the engine.
+    return "native" if mode == "hybrid" else ""
 
 
 def _meilisearch_fulltext_label(cfg: AppConfig) -> str:
@@ -687,22 +686,34 @@ def _serenedb_vector_label(cfg: AppConfig) -> str:
         f"metric:{cfg.serenedb.vector_metric}",
     ]
     if query_mode == "index":
+        index_type = str(cfg.serenedb.vector_index_type or "ivf").strip().lower()
         extras.extend(
             [
-                f"index:{cfg.serenedb.vector_index_type}",
+                f"index:{index_type}",
                 f"quant:{cfg.serenedb.vector_quantization or 'none'}",
-                f"nprobe:{int(cfg.serenedb.vector_search_nprobe)}",
-                f"rerank:{int(cfg.serenedb.vector_rerank_factor)}",
             ]
         )
+        if index_type == "ivf":
+            # IVF-only search settings; HNSW queries do not use them.
+            extras.extend(
+                [
+                    f"nprobe:{int(cfg.serenedb.vector_search_nprobe)}",
+                    f"rerank:{int(cfg.serenedb.vector_rerank_factor)}",
+                ]
+            )
     return f"{model} [{' '.join(extras)}]"
 
 
 def _serenedb_hybrid_label(cfg: AppConfig) -> str:
     model = resolved_embedding_model(cfg)
     extras = [
-        "fusion=rrf",
+        "fusion=server-rrf",
         f"vector-search:{cfg.serenedb.vector_query_mode}",
+        *(
+            [f"vector-index:{str(cfg.serenedb.vector_index_type or 'ivf').strip().lower()}"]
+            if str(cfg.serenedb.vector_query_mode or "exact").strip().lower() == "index"
+            else []
+        ),
         f"lexical-min-match:{float(cfg.serenedb.fulltext_min_match_ratio) * 100.0:g}%",
         f"k={int(cfg.serenedb.hybrid_rrf_k)}",
         f"alpha={float(cfg.serenedb.hybrid_alpha):.2f}",

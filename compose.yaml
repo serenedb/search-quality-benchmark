@@ -110,7 +110,7 @@ services:
 
   serenedb:
     container_name: serenedb
-    image: serenedb/serenedb:26.10.1
+    image: serenedb/serenedb:26.12.1
     ports:
       - "7890:7890"
     environment:

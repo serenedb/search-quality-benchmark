@@ -44,9 +44,6 @@ run, the benchmark cannot show whether gaps that small would hold on a rerun.
 - **Quality floor**: the engine's worst cohort, relative to the best result on
   it. It shows how far an engine falls on its weakest workload.
 - **Dataset wins**: cohorts where the engine matches the best observed score.
-- SereneDB 26.10.1 is benchmarked but unranked in the default view: its hybrid
-  mode is fused by the benchmark client, not by the engine, and such runs are
-  an explicit opt-in in the report.
 
 ![Dataset × engine quality matrix in the Search Quality Benchmark report](docs/images/report-matrix.png)
 
@@ -111,7 +108,7 @@ images in [`compose.yaml`](compose.yaml).
 | Qdrant | `qdrant/qdrant:v1.19.1` | Full-text mode is BM25 sparse vectors (`Qdrant/bm25`); native Query API RRF for hybrid |
 | Milvus | `milvusdb/milvus:v3.0.2` | Native BM25 over concatenated text fields; native RRF for hybrid |
 | MariaDB | `mariadb:11.8.9` | `MATCH ... AGAINST`, `VECTOR INDEX`, weighted RRF in one server-side SQL statement |
-| SereneDB | `serenedb/serenedb:26.10.1` | Exact vector scans (ANN path crashed on repeated 4096-dim queries); hybrid fused client-side |
+| SereneDB | `serenedb/serenedb:26.12.1` | HNSW vector index (`sq8`); weighted RRF in one server-side SQL statement |
 | Weaviate | `cr.weaviate.io/semitechnologies/weaviate:1.39.5` | |
 | Vespa | `vespaengine/vespa:8.751.13` | |
 

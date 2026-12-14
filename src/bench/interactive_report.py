@@ -60,7 +60,6 @@ NATIVE_HYBRID_ENGINES = {
     "vespa",
     "weaviate",
 }
-NON_NATIVE_HYBRID_ENGINES = {"serenedb"}
 OPT_IN_MODE_VARIANTS = {"hybrid-non-native"}
 
 # These are presentation overrides, not an allowlist. Engines without an
@@ -124,10 +123,9 @@ def hybrid_implementation(payload: dict[str, Any], engine: str, mode: str) -> st
     model = str(payload.get("model") or "").strip().lower()
     if engine == "qdrant":
         return "native" if "fusion=native-rrf" in model else "non-native"
-    if engine == "mariadb":
+    if engine in {"mariadb", "serenedb"}:
+        # Server-side SQL fusion is native; older unmarked runs fused client-side.
         return "native" if "fusion=server-rrf" in model else "non-native"
-    if engine in NON_NATIVE_HYBRID_ENGINES:
-        return "non-native"
     if engine in NATIVE_HYBRID_ENGINES or "native" in model:
         return "native"
     # The known non-native implementations are enumerated above. Preserve
@@ -143,10 +141,8 @@ def mode_variant(mode: str, implementation: str) -> str:
 
 def engine_hybrid_implementations(engine: str) -> list[str]:
     """Return implementation classes supported by a bundled engine."""
-    if engine in {"qdrant", "mariadb"}:
+    if engine in {"qdrant", "mariadb", "serenedb"}:
         return ["native", "non-native"]
-    if engine in NON_NATIVE_HYBRID_ENGINES:
-        return ["non-native"]
     if engine in NATIVE_HYBRID_ENGINES:
         return ["native"]
     return []
