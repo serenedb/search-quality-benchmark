@@ -56,6 +56,42 @@ def test_serenedb_schema_uses_bm25_and_ivf_index() -> None:
     assert "VACUUM (REFRESH_TABLE) \"docs\"" in sql
 
 
+def test_serenedb_index_build_falls_back_to_flush_table() -> None:
+    import psycopg
+
+    class _NoRefreshCursor(_FakeCursor):
+        def execute(self, sql: str, params: Any = None) -> None:
+            if "REFRESH_TABLE" in sql:
+                raise psycopg.errors.SyntaxError('unrecognized VACUUM option "refresh_table"')
+            super().execute(sql, params)
+
+    class _NoRefreshConnection(_FakeConnection):
+        def cursor(self) -> _FakeCursor:
+            return _NoRefreshCursor(self)
+
+    backend = SereneDBBackend(SereneDBConfig(table_name="docs"))
+    connection = _NoRefreshConnection()
+    backend._conn = connection  # type: ignore[assignment]
+
+    backend.create_search_index(with_vector=False)
+
+    assert connection.statements[-1][0] == 'VACUUM (FLUSH_TABLE) "docs"'
+
+
+def test_serenedb_search_settings_skip_unknown_names() -> None:
+    backend = SereneDBBackend(
+        SereneDBConfig(table_name="docs", vector_search_nprobe=8, vector_rerank_factor=4)
+    )
+    connection = _FakeConnection([{"name": "sdb_ivf_search_nprobe"}])
+
+    backend._apply_search_settings(connection)  # type: ignore[arg-type]
+
+    statements = [sql for sql, _ in connection.statements]
+    assert "SET sdb_ivf_search_nprobe = 8" in statements
+    assert not any("sdb_rerank_factor" in sql for sql in statements[1:])
+    assert backend.skipped_settings == ["sdb_rerank_factor"]
+
+
 def test_serenedb_bulk_index_binds_float_vector() -> None:
     backend = SereneDBBackend(SereneDBConfig(table_name="docs"))
     connection = _FakeConnection()
@@ -79,37 +115,46 @@ def test_serenedb_bulk_index_binds_float_vector() -> None:
     sql, rows = connection.statements[-1]
     assert count == 1
     assert '"embedding"' in sql
-    assert "%s::FLOAT[3]" in sql
+    assert "%b::FLOAT[3]" in sql  # vectors are sent as binary parameters
     assert rows[0][-1] == [1.0, 2.0, 3.0]
 
 
-def test_serenedb_hybrid_query_uses_weighted_rrf(monkeypatch) -> None:
+def test_serenedb_hybrid_fuses_with_weighted_rrf_in_one_server_side_statement() -> None:
     backend = SereneDBBackend(
         SereneDBConfig(
             table_name="docs",
             hybrid_alpha=0.25,
             hybrid_rrf_k=42,
             hybrid_candidates=10,
-            vector_query_mode="exact",
+            vector_query_mode="index",
         )
     )
-    calls: list[tuple[str, int]] = []
-
-    def search_lexical(query: str, *, limit: int) -> list[dict[str, Any]]:
-        calls.append(("lexical", limit))
-        return [{"doc_id": "lexical"}, {"doc_id": "shared"}]
-
-    def search_vector(vector: list[float], *, limit: int) -> list[dict[str, Any]]:
-        calls.append(("vector", limit))
-        return [{"doc_id": "vector"}, {"doc_id": "shared"}]
-
-    monkeypatch.setattr(backend, "search_lexical", search_lexical)
-    monkeypatch.setattr(backend, "search_vector", search_vector)
+    connection = _FakeConnection([{"doc_id": "shared", "score": 0.02}, {"doc_id": "lexical", "score": 0.01}])
+    backend._conn = connection  # type: ignore[assignment]
 
     rows = backend.search_hybrid("apple", [1.0, 0.0], limit=3)
 
-    assert calls == [("lexical", 10), ("vector", 10)]
-    assert [row["doc_id"] for row in rows] == ["shared", "lexical", "vector"]
+    assert len(connection.statements) == 1
+    sql, params = connection.statements[0]
+    assert "WITH lexical AS (" in sql and "semantic AS (" in sql and "UNION ALL" in sql
+    # The vector branch must stay a plain ORDER BY distance LIMIT to walk the ANN index.
+    assert 'FROM "docs_idx" ORDER BY distance LIMIT %s' in sql
+    assert "ORDER BY distance, doc_id" in sql
+    assert "GROUP BY doc_id ORDER BY score DESC, doc_id LIMIT %s" in sql
+    assert params == (["apple"], ["apple"], 10, [1.0, 0.0], 10, 0.75, 42, 0.25, 42, 3)
+    assert rows == [{"doc_id": "shared", "score": 0.02}, {"doc_id": "lexical", "score": 0.01}]
+
+
+def test_serenedb_exact_hybrid_ranks_vector_ties_by_id() -> None:
+    backend = SereneDBBackend(SereneDBConfig(table_name="docs", vector_query_mode="exact"))
+    connection = _FakeConnection()
+    backend._conn = connection  # type: ignore[assignment]
+
+    backend.search_hybrid("apple", [1.0, 0.0], limit=3)
+
+    sql = connection.statements[0][0]
+    assert 'FROM "docs" ORDER BY distance, id LIMIT %s' in sql
+    assert "ROW_NUMBER() OVER (ORDER BY distance, id)" in sql
 
 
 def test_serenedb_lexical_query_uses_configured_minimum_match() -> None:
@@ -142,14 +187,32 @@ def test_serenedb_vector_query_can_use_exact_or_ann_source() -> None:
     )
     exact._conn = connection  # type: ignore[assignment]
     exact.search_vector([1.0, 0.0], limit=3)
-    assert 'FROM "docs" ORDER BY distance' in connection.statements[-1][0]
+    assert 'FROM "docs" ORDER BY distance, id LIMIT' in connection.statements[-1][0]
 
     indexed = SereneDBBackend(
         SereneDBConfig(table_name="docs", vector_query_mode="index")
     )
     indexed._conn = connection  # type: ignore[assignment]
     indexed.search_vector([1.0, 0.0], limit=3)
-    assert 'FROM "docs_idx" ORDER BY distance' in connection.statements[-1][0]
+    assert 'FROM "docs_idx" ORDER BY distance LIMIT' in connection.statements[-1][0]
+
+
+def test_serenedb_ann_query_has_no_secondary_sort_and_breaks_ties_client_side() -> None:
+    # A secondary ORDER BY key makes SereneDB brute-force instead of walking the ANN index.
+    connection = _FakeConnection(
+        [
+            {"doc_id": "b", "distance": 0.2},
+            {"doc_id": "c", "distance": 0.1},
+            {"doc_id": "a", "distance": 0.2},
+        ]
+    )
+    indexed = SereneDBBackend(SereneDBConfig(table_name="docs", vector_query_mode="index"))
+    indexed._conn = connection  # type: ignore[assignment]
+
+    rows = indexed.search_vector([1.0, 0.0], limit=3)
+
+    assert ", id" not in connection.statements[-1][0]
+    assert [row["doc_id"] for row in rows] == ["c", "a", "b"]
 
 
 def test_serenedb_profiles_appear_in_index_and_run_matrices(tmp_path: Path) -> None:

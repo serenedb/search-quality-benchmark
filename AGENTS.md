@@ -45,8 +45,8 @@ This CLI benchmarks retrieval quality and performance on IR datasets across:
 - MariaDB vector search (`VECTOR INDEX` + `VEC_DISTANCE`)
 - MariaDB hybrid search (one server-side CTE query with weighted reciprocal-rank fusion of full-text and vector rankings)
 - SereneDB full-text search (inverted index + BM25)
-- SereneDB vector search (exact scan over cached user-provided vectors in bundled profiles)
-- SereneDB hybrid search (weighted reciprocal-rank fusion of BM25 and exact vector rankings in bundled profiles)
+- SereneDB vector search (HNSW index over cached user-provided vectors in bundled profiles)
+- SereneDB hybrid search (one server-side SQL statement with weighted reciprocal-rank fusion of BM25 and HNSW vector rankings in bundled profiles)
 - Weaviate lexical search
 - Weaviate vector search (user-provided vectors from the shared cache)
 - Weaviate hybrid search (query text + cached query vector)
@@ -410,13 +410,13 @@ embedding:
 - `serenedb.host`, `port`, `user`, `password`, and `database`: PostgreSQL-wire connection settings (defaults: `127.0.0.1:7890`, `postgres`, `bench`, `postgres`)
 - `serenedb.table_name`: combined table and inverted-index relation used for all three search modes
 - `serenedb.text_fields`: fields tokenized by the English text-search dictionary and scored with BM25
-- `serenedb.fulltext_min_match_ratio`: fraction of whitespace-delimited query terms that must match in each text field; the client passes all terms through `has_any_tokens` and derives SereneDB's integer `min_match` with `ceil(term_count × ratio)`. Bundled profiles use `0.1`, because pure wide-OR queries reproducibly terminate SereneDB `26.10.1` on verbose datasets such as ArguAna.
+- `serenedb.fulltext_min_match_ratio`: fraction of whitespace-delimited query terms that must match in each text field; the client passes all terms through `has_any_tokens` and derives SereneDB's integer `min_match` with `ceil(term_count × ratio)`. Bundled profiles use `0.1`.
 - `serenedb.vector_field`: fixed-size `FLOAT[N]` column populated from the shared vector cache
 - `serenedb.vector_metric`: `cosine`, `l2`, `l1`, or `ip`
-- `serenedb.vector_index_type`: `ivf` or `hnsw`; bundled profiles use IVF
+- `serenedb.vector_index_type`: `ivf` or `hnsw`; bundled profiles use HNSW, like Manticore
 - `serenedb.vector_quantization`: optional SereneDB vector quantizer; bundled profiles use `sq8`
-- `serenedb.vector_query_mode`: `exact` reads the base table for a stable exact scan; `index` reads the inverted-index relation and uses its ANN implementation. Bundled profiles use `exact` because SereneDB `26.10.1` terminates with `SIGSEGV` under repeated 4096-dimensional ANN queries; use `index` only after validating the deployed SereneDB version.
-- `serenedb.vector_search_nprobe` / `vector_rerank_factor`: query-time IVF search settings; bundled profiles use SereneDB's documented defaults `8` and `4`
+- `serenedb.vector_query_mode`: `exact` reads the base table for an exact scan; `index` reads the inverted-index relation and uses its ANN implementation. Bundled profiles use `index`.
+- `serenedb.vector_search_nprobe` / `vector_rerank_factor`: query-time IVF search settings, which HNSW queries ignore; the values `8` and `4` are SereneDB's documented IVF defaults. A setting the server does not define is skipped rather than failing the connection: SereneDB `26.12` replaced `sdb_rerank_factor` with `sdb_ann_rescore_width`.
 - `serenedb.hybrid_alpha`, `hybrid_rrf_k`, and `hybrid_candidates`: weighted RRF blend and candidate depth
 
 ### Weaviate Config
@@ -523,7 +523,7 @@ manticore_vector_only:
 - SereneDB tables:
   - lexical, vector, and hybrid modes share one table and one inverted index relation
   - an English text-search dictionary supplies token normalization and stemming for BM25
-  - vector profiles build an IVF index over cached vectors; hybrid queries fetch the BM25 and vector candidate lists separately and combine them client-side with weighted RRF (SereneDB `26.10.1` can reject an equivalent SQL `UNION` with an invalid-Unicode construction error)
+  - vector profiles build an HNSW index (sq8) over cached vectors; hybrid queries rank the BM25 and vector candidate lists and fuse them with weighted RRF in one server-side SQL statement (CTEs, `ROW_NUMBER()`, `UNION ALL`), like MariaDB
 - Weaviate collections:
   - combined collection name: `weaviate.collection_name`
   - lexical, vector, and hybrid all use the same physical collection/class
@@ -673,9 +673,11 @@ Behavior:
 - SereneDB vector indexing:
   - uses the shared cache only and fails on cache misses,
   - stores the cached vectors in a fixed-size `FLOAT[N]` column,
-  - creates a combined BM25 + IVF inverted index,
-  - bundled runs query vectors with an exact base-table scan; `vector_query_mode: index` enables the ANN relation when a server version has been validated as stable,
-  - uses weighted reciprocal-rank fusion for hybrid queries (`hybrid_rrf_k`, `hybrid_alpha`).
+  - sends vectors as binary query parameters, which is much cheaper than text-encoding 4096 floats per row,
+  - creates a combined BM25 + vector (HNSW in bundled profiles) inverted index,
+  - finishes the build with `VACUUM (REFRESH_TABLE)`, or with `VACUUM (FLUSH_TABLE)` on SereneDB `26.12` and newer, which replaced `REFRESH_*` with `FLUSH_*`,
+  - bundled runs query the HNSW index (`vector_query_mode: index`) with a plain `ORDER BY distance LIMIT k` and break distance ties client-side; SereneDB walks the ANN index only for that form, and a secondary sort key such as `id` makes it scan every stored vector, which is why `exact` mode keeps `ORDER BY distance, id`,
+  - uses server-side weighted reciprocal-rank fusion for hybrid queries (`hybrid_rrf_k`, `hybrid_alpha`, `hybrid_candidates`); the vector branch keeps the plain `ORDER BY distance LIMIT k` form.
 
 SereneDB lexical queries use `has_any_tokens` with the configured minimum-match
 ratio for both full-text runs and the lexical branch of hybrid runs. Short
@@ -1030,8 +1032,8 @@ Combined report (`bench report`):
   selecting both imposes no eligibility constraint, collapses
   native/non-native hybrid to the better result, and retains selected
   full-text/vector-only cells. Engine capabilities are explicit in the report
-  data: Qdrant and MariaDB support both classes across artifact history,
-  SereneDB is non-native, and the other bundled hybrid engines are native.
+  data: Qdrant, MariaDB, and SereneDB support both classes across artifact
+  history, and the other bundled hybrid engines are native.
 - `hybrid-non-native` is an opt-in report mode. It is removed from
   `meta.defaultModes` even when the selected default artifacts contain such a
   run, so initial page load and `Reset` leave its checkbox unchecked. Results
@@ -1041,8 +1043,8 @@ Combined report (`bench report`):
   separate result sets and that these measurements are exploratory rather than
   directly comparable with native engine hybrid results.
 - New hybrid artifacts record `hybrid_implementation`. For legacy artifacts,
-  classify unmarked MariaDB and SereneDB hybrid as non-native; MariaDB
-  `fusion=server-rrf` is native/server-side. Classify Qdrant by its model label
+  classify unmarked MariaDB and SereneDB hybrid as non-native; MariaDB and
+  SereneDB `fusion=server-rrf` is native/server-side. Classify Qdrant by its model label
   (`fusion=native-rrf` is native, older `fusion=rrf` is non-native); the other
   bundled hybrid engines are native. A recorded field takes priority over
   legacy inference.

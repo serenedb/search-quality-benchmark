@@ -277,16 +277,15 @@ serenedb:
   text_fields: ["title", "abstract"]
   # Fraction of whitespace-delimited query terms that must match. SereneDB
   # accepts an integer min_match, which the client derives with ceil().
-  # The bundled 10% avoids a SereneDB 26.10.1 crash on wide OR queries.
   fulltext_min_match_ratio: 0.1
   vector_field: "embedding"
   vector_metric: "cosine"
-  vector_index_type: "ivf"
+  vector_index_type: "hnsw"
   vector_quantization: "sq8"
   # "exact" scans the base table; "index" queries the configured ANN index.
-  # Bundled profiles use exact because SereneDB 26.10.1 crashes on repeated
-  # 4096-dimensional ANN queries.
-  vector_query_mode: "exact"
+  # Bundled profiles query an HNSW index, like Manticore.
+  vector_query_mode: "index"
+  # IVF-only search settings; HNSW queries ignore them.
   vector_search_nprobe: 8
   vector_rerank_factor: 4
   hybrid_alpha: 0.5

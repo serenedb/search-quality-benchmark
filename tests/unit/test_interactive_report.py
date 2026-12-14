@@ -128,7 +128,7 @@ def test_report_includes_serenedb_only_when_it_has_a_versioned_run(
             "version": "26.10.1",
             "image": "unknown",
             "imageCreatedAt": "",
-            "hybridImplementations": ["non-native"],
+            "hybridImplementations": ["native", "non-native"],
         }
     }
     assert data["runs"][0]["engine"] == "serenedb"
@@ -201,6 +201,11 @@ def test_hybrid_implementation_classifies_legacy_and_recorded_runs() -> None:
         "hybrid",
     ) == "native"
     assert generator.hybrid_implementation({}, "serenedb", "hybrid") == "non-native"
+    assert generator.hybrid_implementation(
+        {"model": "embedding [fusion=server-rrf vector-search:index]"},
+        "serenedb",
+        "hybrid",
+    ) == "native"
     assert generator.hybrid_implementation({}, "milvus", "hybrid") == "native"
     assert generator.hybrid_implementation(
         {"hybrid_implementation": "native"}, "mariadb", "hybrid"
@@ -214,7 +219,10 @@ def test_hybrid_implementation_classifies_legacy_and_recorded_runs() -> None:
         "native",
         "non-native",
     ]
-    assert generator.engine_hybrid_implementations("serenedb") == ["non-native"]
+    assert generator.engine_hybrid_implementations("serenedb") == [
+        "native",
+        "non-native",
+    ]
     assert generator.engine_hybrid_implementations("elasticsearch") == ["native"]
     assert generator.engine_hybrid_implementations("future_search") == []
 
